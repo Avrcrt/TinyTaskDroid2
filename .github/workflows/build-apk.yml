@@ -1,0 +1,86 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Unpack source zip (if present) and locate the Gradle project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # The project is uploaded as a zip at the repo root; unpack it if so.
+          shopt -s nullglob
+          for z in ./*.zip; do
+            echo "Unpacking $z"
+            unzip -q -o "$z" -d _src
+          done
+
+          # Find the shallowest folder that contains a Gradle settings file.
+          DIR=$(find . -path ./.git -prune -o \
+                  \( -name settings.gradle -o -name settings.gradle.kts \) -print \
+                | awk -F/ '{print NF, $0}' | sort -n | head -n1 | cut -d' ' -f2- \
+                | xargs -r dirname)
+
+          if [ -z "${DIR:-}" ]; then
+            echo "::error::No settings.gradle(.kts) found. Is the Android project in the repo or in a .zip at the repo root?"
+            find . -path ./.git -prune -o -print | head -n 100
+            exit 1
+          fi
+
+          echo "Gradle project folder: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+          if [ -f "$DIR/gradlew" ]; then
+            chmod +x "$DIR/gradlew"
+            echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No gradlew found, falling back to a Gradle install."
+            echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.locate.outputs.has_wrapper == 'true' && 'wrapper' || '8.7' }}
+
+      - name: Build debug APK
+        working-directory: ${{ steps.locate.outputs.dir }}
+        shell: bash
+        run: |
+          if [ "${{ steps.locate.outputs.has_wrapper }}" = "true" ]; then
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TinyTaskDroid-debug-apk
+          path: ${{ steps.locate.outputs.dir }}/**/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
